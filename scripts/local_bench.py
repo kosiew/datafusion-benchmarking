@@ -18,6 +18,8 @@ For each requested benchmark:
   * anything else                    → `bench.sh run <name> [query]`
 Then `bench.sh compare` (min), `bench.sh compare_detail` (mean ±stddev) and
 `critcmp` are run over whatever artifacts each side produced.
+Criterion results get a "Benchmark Summary" table shaped like compare.py's
+(mean, ±5% noise threshold), so every benchmark kind ends with a summary.
 
 \b
 The benchmark command can be given in any of these forms:
@@ -44,6 +46,7 @@ Rich. bench.sh's compare step needs `uv`, Criterion comparison needs `critcmp`
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import platform
@@ -70,6 +73,7 @@ from rich.progress import (
     TextColumn,
     TimeElapsedColumn,
 )
+from rich.table import Table
 from rich.text import Text
 
 BASE_LABEL = "baseline"
@@ -87,6 +91,8 @@ TPCH_DIRECT = {
 CRITERION_DATASETS = {"sql_planner": ["clickbench_partitioned"]}
 # Build settings the GKE runner forces (controller/src/runner/build_env.rs).
 THIN_LTO_ENV = {"CARGO_PROFILE_RELEASE_LTO": "thin", "CARGO_PROFILE_BENCH_LTO": "thin"}
+# compare.py's default --noise-threshold: changes within ±5% are "no change".
+NOISE_THRESHOLD = 0.05
 
 # Runs a command and records its resource usage. ru_maxrss of RUSAGE_CHILDREN
 # covers every descendant reaped below this fresh process, so it is per-run.
@@ -1154,6 +1160,77 @@ def compare_shell_results(context: BenchmarkContext) -> list[str]:
     ]
 
 
+def human_nanos(ns: float) -> str:
+    """Criterion times span ns to s, so scale the unit instead of fixing ms."""
+    for unit, scale in (("s", 1e9), ("ms", 1e6), ("µs", 1e3)):
+        if ns >= scale:
+            return f"{ns / scale:.2f}{unit}"
+    return f"{ns:.2f}ns"
+
+
+def criterion_means(export: dict) -> dict[str, float]:
+    """Mean time (ns) per benchmark ID in a `critcmp --export` document.
+    critcmp's table shows the same mean (±std_dev), so the summary agrees with it."""
+    return {
+        bench_id: bench["criterion_estimates_v1"]["mean"]["point_estimate"]
+        for bench_id, bench in export["benchmarks"].items()
+    }
+
+
+def criterion_summary(
+    base: dict[str, float] | None,
+    changed: dict[str, float],
+    base_label: str,
+    changed_label: str,
+    threshold: float = NOISE_THRESHOLD,
+) -> str:
+    """A "Benchmark Summary" table in compare.py's shape for Criterion results.
+
+    Benchmarks present on only one side are counted as failures, as compare.py
+    counts a query that failed on either side, and are left out of the totals.
+    With no baseline (a new bench) only the changed side's totals are shown."""
+    table = Table(show_header=True, header_style="bold magenta")
+    table.add_column("Benchmark Summary", justify="left", style="dim")
+    table.add_column("", justify="right", style="dim")
+
+    if base is None:
+        total = sum(changed.values())
+        table.add_row(f"Total Time ({changed_label})", human_nanos(total))
+        table.add_row(
+            f"Average Time ({changed_label})",
+            human_nanos(total / len(changed) if changed else 0.0),
+        )
+        table.add_row("Benchmarks without Baseline", str(len(changed)))
+    else:
+        common = sorted(base.keys() & changed.keys())
+        faster = slower = same = 0
+        for bench_id in common:
+            change = changed[bench_id] / base[bench_id]
+            if 1.0 - threshold <= change <= 1.0 + threshold:
+                same += 1
+            elif change < 1.0:
+                faster += 1
+            else:
+                slower += 1
+        base_total = sum(base[b] for b in common)
+        changed_total = sum(changed[b] for b in common)
+        n = len(common) or 1
+        table.add_row(f"Total Time ({base_label})", human_nanos(base_total))
+        table.add_row(f"Total Time ({changed_label})", human_nanos(changed_total))
+        table.add_row(f"Average Time ({base_label})", human_nanos(base_total / n))
+        table.add_row(f"Average Time ({changed_label})", human_nanos(changed_total / n))
+        table.add_row("Benchmarks Faster", str(faster))
+        table.add_row("Benchmarks Slower", str(slower))
+        table.add_row("Benchmarks with No Change", str(same))
+        table.add_row(
+            "Benchmarks with Failure", str(len(base.keys() ^ changed.keys()))
+        )
+
+    buf = io.StringIO()
+    Console(file=buf, width=120, color_system=None, force_terminal=False).print(table)
+    return buf.getvalue()
+
+
 def compare_criterion_results(context: BenchmarkContext, follows: bool) -> str:
     """critcmp output for the sides that saved a Criterion baseline; `follows`
     means it comes after other report text and needs a separating newline."""
@@ -1169,6 +1246,7 @@ def compare_criterion_results(context: BenchmarkContext, follows: bool) -> str:
     exports = context.workdir / "criterion-exports" / context.run_id
     exports.mkdir(parents=True, exist_ok=True)
     files = []
+    means: dict[str, dict[str, float]] = {}
     for side in (base, changed) if base_crit else (changed,):
         path = exports / f"{side.name}.json"
         path.write_text(
@@ -1184,8 +1262,14 @@ def compare_criterion_results(context: BenchmarkContext, follows: bool) -> str:
             )
         )
         files.append(str(path))
+        if not DRY_RUN:
+            means[side.name] = criterion_means(json.loads(path.read_text()))
     out = run(["critcmp", *files], context.workdir, check=False)
     prefix = "" if base_crit else "New benchmark — changed-only Criterion results:\n\n"
+    if means:
+        out = out.rstrip("\n") + "\n\n" + criterion_summary(
+            means.get(base.name), means[changed.name], base.name, changed.name
+        )
     return ("\n" if follows else "") + prefix + out
 
 
