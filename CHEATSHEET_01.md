@@ -1,0 +1,222 @@
+# Benchmark cheat sheet: local command → PR comment
+
+How to turn a local DataFusion benchmark command into a comment that makes the
+bot run it on an `apache/datafusion` PR. The bot compares the PR head
+(`changed`) against the merge base with `main` (`baseline`) and posts the
+results to the PR.
+
+## Comment syntax
+
+````
+run benchmark <name> [<name> ...]
+```yaml
+env:                # shared by both sides
+  KEY: value
+baseline:
+  ref: <sha or branch>   # default: merge base with main
+  env:
+    KEY: value      # overrides shared env on this side
+changed:
+  ref: <sha or branch>   # default: PR head
+  env:
+    KEY: value
+```
+````
+
+- Only `env`, `baseline` and `changed` are allowed. Unknown keys (for example `features:`) are rejected.
+- Several names start one job each, and each posts its own result comment.
+- Quote values that contain spaces, `:`, `|` or `*`.
+
+## How a name is resolved
+
+| Name is… | The runner runs… | Where |
+|---|---|---|
+| a Criterion `[[bench]]` target in the PR checkout | `cargo bench --features=parquet,<required-features> --bench <name> -- --save-baseline <side> [$BENCH_FILTER]` | each side's own checkout |
+| anything else | `./bench.sh run <name>` with `DATAFUSION_DIR=<side>` | `bench.sh` from **main** |
+
+## Mapping local flags
+
+| Local command | In the comment |
+|---|---|
+| `cargo bench --bench X` | `run benchmark X` |
+| `-p <crate>` | Not needed. Leave it out. If two crates share the bench name, both run. |
+| `--features F` | Not possible. Add `required-features = ["F"]` to the `[[bench]]` entry instead. `parquet` is always on. |
+| `-- <criterion filter>` | `env: BENCH_FILTER: "<filter>"` (a regex) |
+| `RUSTFLAGS=…` | `env: RUSTFLAGS: "…"` |
+| `DATAFUSION_*=…` config vars | the same name under `env:` |
+| `--query N` (SQL harness suites) | `env: BENCH_QUERY: N` |
+| `--query N` (dfbench suites: tpch, tpcds, clickbench, h2o window/join, sort_tpch) | Not possible. All queries run. |
+| `--iterations N` | Not possible. Criterion picks sample counts, and `bench.sh` hard-codes iterations. |
+| `--partitions N` | `env: DATAFUSION_EXECUTION_TARGET_PARTITIONS: "N"` |
+| `--mem-pool-type T` / `--memory-limit L` | `env: MEM_POOL_TYPE: T` / `MEMORY_LIMIT: L` |
+| `--output`, `--path`, `--query_path` | Set by the runner. Leave them out. |
+
+## Examples
+
+### Criterion benches
+
+```
+cargo bench -p datafusion-physical-expr --bench binary_op -- short_circuit
+```
+```yaml
+run benchmark binary_op
+env:
+  BENCH_FILTER: short_circuit
+```
+
+```
+cargo bench -p datafusion-functions-window --bench nth_value -- last_value_expanding
+```
+```yaml
+run benchmark nth_value
+env:
+  BENCH_FILTER: last_value_expanding|nth_value_neg10_expanding
+```
+
+```
+cargo bench -p datafusion --bench sql_planner -- '^logical_nested_(select|qualified_wildcard)_'
+```
+```yaml
+run benchmark sql_planner
+env:
+  BENCH_FILTER: '^logical_nested_(select|qualified_wildcard)_'
+baseline:
+  ref: <bench-only commit SHA>
+```
+
+```
+cargo bench -p datafusion --features parquet --bench parquet_bloom_filter_pruning
+```
+```yaml
+run benchmark parquet_bloom_filter_pruning
+baseline:
+  ref: <bench-only commit SHA>
+```
+
+```
+RUSTFLAGS="-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6" \
+  cargo bench --bench unicode_expressions -- '^(left|right)/|^[lr]pad .*unicode'
+```
+```yaml
+run benchmark unicode_expressions
+env:
+  BENCH_FILTER: "^(left|right)/|^[lr]pad .*unicode"
+  RUSTFLAGS: "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"
+```
+
+### SQL harness suites (`benchmark_runner`)
+
+```
+cargo run --release --bin benchmark_runner -- h2o --subgroup window_sorted --query 8 --size small -f parquet
+```
+```yaml
+run benchmark h2o_small_window_sorted_parquet
+env:
+  BENCH_QUERY: 8
+  DATA_DIR: /workspace/datafusion-bench/benchmarks/data   # needed until the runner exports DATA_DIR
+```
+
+```
+cargo run --release --bin benchmark_runner -- array_agg_distinct --query 1
+```
+```yaml
+run benchmark array_agg_distinct
+```
+
+```
+DATAFUSION_OPTIMIZER_SINGLE_DISTINCT_PREFER_NATIVE=true \
+  cargo run --release --bin benchmark_runner -- grouped_count_distinct \
+  --partitions 1 --mem-pool-type greedy --memory-limit 1G
+```
+```yaml
+run benchmark grouped_count_distinct
+env:
+  DATAFUSION_OPTIMIZER_SINGLE_DISTINCT_PREFER_NATIVE: "true"
+  DATAFUSION_EXECUTION_TARGET_PARTITIONS: "1"
+  MEM_POOL_TYPE: greedy
+  MEMORY_LIMIT: 1G
+```
+
+A suite that exists **only on the PR branch** (its `bench.sh` case isn't on main) must go through the `sql` target:
+
+```
+cargo run --release --bin benchmark_runner -- set_operations --criterion --partitions 4
+```
+```yaml
+run benchmark sql
+env:
+  BENCH_NAME: set_operations
+  DATAFUSION_EXECUTION_TARGET_PARTITIONS: "4"
+baseline:
+  ref: <bench-only commit SHA>
+```
+
+Comparing a config option that's off on the baseline and on in the PR:
+
+```yaml
+run benchmark sql
+env:
+  BENCH_NAME: staged_sort
+baseline:
+  ref: <bench-only commit SHA>
+changed:
+  env:
+    DATAFUSION_EXECUTION_ENABLE_STAGED_SORT: "true"
+```
+
+### dfbench suites (`bench.sh`)
+
+```
+DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true dfbench tpcds --query 64 ...
+```
+```yaml
+run benchmark tpcds
+env:
+  DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS: true
+```
+All TPC-DS queries run. Q64 appears in the table.
+
+```
+benchmark_runner -- h2o --subgroup window --query 29 --size small --format parquet
+```
+```yaml
+run benchmark h2o_small_window_parquet
+```
+All 29 queries run. Q29 appears as "Query 29".
+
+```
+sort_tpch (full ORDER BY) and topk_tpch (LIMIT 100)
+```
+```yaml
+run benchmark sort_tpch topk_tpch
+```
+
+Off vs on in the same run:
+```yaml
+run benchmark tpcds
+baseline:
+  env:
+    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS: false
+changed:
+  env:
+    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS: true
+```
+
+## Choosing the baseline
+
+- **The benchmark is already on main:** use the default baseline (no `baseline:` block).
+- **The PR adds the benchmark itself:** set `baseline: ref:` to the full SHA of the PR's bench-only commit. Otherwise the baseline has nothing to run and you get a branch-only table.
+- **The baseline gives wrong results** (for example a correctness fix makes an `assert` fail): Criterion stops at the first failing query, and later queries show no baseline timing. Use a baseline commit that already includes the fix.
+- **After a rebase,** every SHA changes. Update the ref.
+
+## Gotchas
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `git merge-base HEAD origin/main exited with code 1` | PR is more than ~200 commits behind main (shallow clone). `baseline: ref:` doesn't avoid it. | Rebase the PR, or cherry-pick it onto main in a `DRAFT Bench NNNNN` PR. |
+| `bench.sh` usage text, then `BackoffLimitExceeded` | Suite only exists on the branch; `bench.sh` comes from main | Use `run benchmark sql` with `BENCH_NAME`. |
+| `No files found at …/datafusion-base/benchmarks/data/…` | `bench.sh` doesn't export `DATA_DIR` to the SQL harness | `env: DATA_DIR: /workspace/datafusion-bench/benchmarks/data` |
+| `Could not find protoc` (substrait benches) | Runner image has no `protoc` | Runner PR adds `protobuf-compiler`. Until it's deployed, use `required-features = ["protoc"]`. |
+| Branch in your fork isn't found | The runner only fetches `apache/datafusion` and `refs/pull/N/head` | Open a (draft) PR from the branch and comment there. |
+| `run benchmark sql` with a suite needing external data fails | The Criterion path only generates data for `sql_planner` | Use the suite's `bench.sh` name instead. |
+| `PARTITIONS: N` has no effect | `--partitions` has no env form any more | Use `DATAFUSION_EXECUTION_TARGET_PARTITIONS`. |
