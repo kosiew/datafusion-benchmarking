@@ -85,6 +85,18 @@ baseline:
 ```
 
 ```
+cargo bench -p datafusion --bench sql_planner -- optimizer_wide_union_all
+```
+```yaml
+run benchmark sql_planner
+env:
+  BENCH_FILTER: optimizer_wide_union_all
+baseline:
+  ref: <bench-only commit SHA>   # e.g. 37fd893edb8033937bcde4abdec3acfde5d08363 on #27527
+```
+`sql_planner` always generates the `clickbench_partitioned` dataset first, even when the selected benchmarks don't use it.
+
+```
 cargo bench -p datafusion --features parquet --bench parquet_bloom_filter_pruning
 ```
 ```yaml
@@ -201,6 +213,33 @@ changed:
   env:
     DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS: true
 ```
+
+Two commits, runtime and peak memory, at default and 128 target partitions
+(one comment per partition setting, because `env:` applies to the whole comment):
+```yaml
+run benchmark tpch
+baseline:
+  ref: <old commit SHA>   # e.g. a89ca53c7b857d10413f754bffe7c1378f7dbba2 on #27740
+changed:
+  ref: <new commit SHA>   # e.g. d61f3ca42747c157c7e0be5fb8abafc5c65bfacf
+```
+```yaml
+run benchmark tpch
+env:
+  DATAFUSION_EXECUTION_TARGET_PARTITIONS: "128"
+baseline:
+  ref: <old commit SHA>
+changed:
+  ref: <new commit SHA>
+```
+- Default target partitions is the pod's CPU count (about 12).
+- Runtime: the per-query timing table.
+- Peak memory: the "Peak memory" row in each side's resource table. Label it
+  peak RSS of the benchmark process tree for the whole run, not per query.
+- Don't set a memory limit just to get "Memory Pool Peaks". A limit changes
+  what the query does, so the workload no longer matches.
+- If a commit in between may cause a regression, post the same comment again
+  with `baseline: ref:` set to that commit (e.g. `0e9a38f277bb2c3141ec93cb88cc84228e4142a0`).
 
 ## Choosing the baseline
 
