@@ -879,11 +879,6 @@ async fn cache_data(bench: &str, bench_dir: &str) -> Result<()> {
 
 /// [`cache_data`] with the wrapper's path injectable, for tests. Falls back to
 /// `bench.sh data` when the wrapper is absent (e.g. outside the runner image).
-///
-/// The fallback does not share the wrapper's "no data step" exception: there,
-/// a suite with no `bench.sh data` branch (e.g. `array_agg_distinct`, see
-/// apache/datafusion#28441) fails here instead of running. Only the wrapper is
-/// used in production, so the exception lives there alone.
 async fn generate_data(cache_script: &Path, bench: &str, bench_dir: &Path) -> Result<()> {
     let result = if cache_script.exists() {
         shell::run_command(
@@ -1383,12 +1378,12 @@ mod tests {
     }
 
     #[test]
-    fn cache_data_script_treats_missing_data_step_as_nothing_to_generate() {
+    fn cache_data_script_fails_on_unknown_benchmark() {
         for bucket in [None, Some("bucket")] {
             let run = run_cache_data_script(UNKNOWN_DATA_BENCH_SH, bucket);
-            assert!(run.success, "bucket={bucket:?}: {}", run.stdout);
+            assert!(!run.success, "bucket={bucket:?}: {}", run.stdout);
             assert!(
-                run.stdout.contains("No data step for tpch"),
+                run.stdout.contains("unknown benchmark 'tpch'"),
                 "{}",
                 run.stdout
             );
@@ -1404,16 +1399,6 @@ mod tests {
             assert!(!run.success, "bucket={bucket:?}");
             assert!(!run.cache_calls.contains("upload"), "{}", run.cache_calls);
         }
-    }
-
-    #[test]
-    fn cache_data_script_unknown_line_for_another_name_is_still_a_failure() {
-        // Only bench.sh's error for *this* benchmark means "no data step".
-        let run = run_cache_data_script(
-            r#"echo "Error: unknown benchmark 'other' for data generation"; exit 1"#,
-            None,
-        );
-        assert!(!run.success, "{}", run.stdout);
     }
 
     #[test]
